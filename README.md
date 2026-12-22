@@ -23,16 +23,10 @@ npm run start:interview
 
 **Or directly inside the module directory:**
 ```bash
-# Option A (Standard module):
 cd interview-module
 npm start
 # OR
 node server.js
-
-# Option B (Final_Interview_Module):
-cd Final_Interview_Module
-npm start
-# (Note: Use 'npm start' which executes through 'interview-platform')
 ```
 > The interview module runs on **http://localhost:3000**.  
 > Test connectivity via health check: `http://localhost:3000/api/health`.
