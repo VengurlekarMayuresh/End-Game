@@ -1078,8 +1078,22 @@ function detectPreferredLanguage(studentProfile) {
 function selectJdFilteredQuestions(jobDetails, coreTopics = [], seed = Date.now(), studentProfile = null) {
   const language = detectPreferredLanguage(studentProfile);
 
-  // Collect candidate skill tags for targeted question matching
-  const resumeKeywords = new Set(coreTopics.map(t => t.toLowerCase()));
+  // Collect BOTH Job Description keywords AND candidate skill tags (never include HARD)
+  const jdKeywords = new Set();
+  if (jobDetails) {
+    const jdText = [
+      jobDetails.title,
+      jobDetails.requirements,
+      jobDetails.responsibilities,
+      jobDetails.description,
+      ...(Array.isArray(jobDetails.skills) ? jobDetails.skills : [])
+    ].filter(Boolean).join(' ').toLowerCase();
+    jdText.split(/[^a-z0-9.+#]+/).forEach(w => {
+      if (w.length >= 2) jdKeywords.add(w);
+    });
+  }
+
+  const resumeKeywords = new Set(coreTopics.map(t => (t || '').toLowerCase()).filter(Boolean));
   if (studentProfile?.skills) {
     studentProfile.skills.forEach(s => {
       const name = (typeof s === 'string' ? s : s.name || '').toLowerCase();
@@ -1087,11 +1101,14 @@ function selectJdFilteredQuestions(jobDetails, coreTopics = [], seed = Date.now(
     });
   }
 
-  // ── 1. DSA CODE QUESTIONS: Accessible & Practical (EASY / Foundational) ──
+  const isEasyOrMed = (q) => q.difficulty === 'EASY' || q.difficulty === 'MEDIUM';
+
+  // ── 1. DSA CODE QUESTIONS: 1 EASY + 1 MEDIUM (strictly no HARD) ──
   const easyDsa = shuffleWithSeed(DSA_CODE_QUESTION_BANK.filter(q => q.difficulty === 'EASY'), seed);
+  const medDsa = shuffleWithSeed(DSA_CODE_QUESTION_BANK.filter(q => q.difficulty === 'MEDIUM'), seed + 7);
   const pickedDsa = [
     easyDsa[0] || DSA_CODE_QUESTION_BANK[0],
-    easyDsa[1] || easyDsa[0] || DSA_CODE_QUESTION_BANK[1]
+    medDsa[0] || easyDsa[1] || DSA_CODE_QUESTION_BANK[1]
   ].map(q => ({
     ...q,
     language,
@@ -1100,37 +1117,41 @@ function selectJdFilteredQuestions(jobDetails, coreTopics = [], seed = Date.now(
     _hiddenTestCases: q.hiddenTestCases,
   }));
 
-  // ── 2. SQL QUESTIONS: 2 Accessible + 1 Moderate (Filtering, Aggregation, Basic Join) ──
+  // ── 2. SQL QUESTIONS: Easy-to-Medium ONLY (filtering, aggregation, basic joins) ──
   const easySql = shuffleWithSeed(SQL_QUESTION_BANK.filter(q => q.difficulty === 'EASY'), seed + 13);
   const medSql = shuffleWithSeed(SQL_QUESTION_BANK.filter(q => q.difficulty === 'MEDIUM'), seed + 19);
 
   const pickedSql = [
-    easySql[0] || SQL_QUESTION_BANK[2],
-    easySql[1] || SQL_QUESTION_BANK[0],
-    medSql[0] || SQL_QUESTION_BANK[1]
-  ];
+    easySql[0] || SQL_QUESTION_BANK[0],
+    medSql[0] || easySql[1] || SQL_QUESTION_BANK[1],
+    medSql[1] || easySql[1] || easySql[0] || SQL_QUESTION_BANK[2]
+  ].filter(Boolean);
 
-  // ── 3. CORE CS / ROLE-SPECIFIC QUESTIONS: Practical & Foundational Concepts ──
-  // Match candidate resume skills first
-  const resumeMatchedCs = CORE_CS_QUESTION_BANK.filter(q => {
+  // ── 3. CORE CS / ROLE-SPECIFIC QUESTIONS: JD-matched first, EASY & MEDIUM only ──
+  const matchScore = (q) => {
     const qTopic = (q.topic || '').toLowerCase();
     const qTags = (q.tags || []).map(t => t.toLowerCase());
-    for (const kw of resumeKeywords) {
-      if (qTopic.includes(kw) || qTags.some(t => t.includes(kw) || kw.includes(t))) return true;
+    let score = 0;
+    for (const kw of jdKeywords) {
+      if (qTopic.includes(kw) || qTags.some(t => t.includes(kw))) score += 2;
     }
-    return false;
-  });
+    for (const kw of resumeKeywords) {
+      if (qTopic.includes(kw) || qTags.some(t => t.includes(kw) || kw.includes(t))) score += 1;
+    }
+    return score;
+  };
 
-  const csEasyPool = shuffleWithSeed(
-    (resumeMatchedCs.some(q => q.difficulty === 'EASY') ? resumeMatchedCs : CORE_CS_QUESTION_BANK)
-      .filter(q => q.difficulty === 'EASY'),
-    seed + 31
-  );
+  const csPool = CORE_CS_QUESTION_BANK.filter(isEasyOrMed);
+  const matchedCs = csPool.filter(q => matchScore(q) > 0);
+  const activeCsPool = matchedCs.length >= 2 ? matchedCs : csPool;
+
+  const csEasyPool = shuffleWithSeed(activeCsPool.filter(q => q.difficulty === 'EASY'), seed + 31);
+  const csMedPool = shuffleWithSeed(activeCsPool.filter(q => q.difficulty === 'MEDIUM'), seed + 37);
 
   const pickedCoreCs = [
-    csEasyPool[0] || CORE_CS_QUESTION_BANK[1],
-    csEasyPool[1] || CORE_CS_QUESTION_BANK[2] || CORE_CS_QUESTION_BANK[0]
-  ];
+    csEasyPool[0] || csMedPool[0] || csPool[0],
+    csMedPool[0] || csEasyPool[1] || csPool[1]
+  ].filter((q, idx, arr) => q && arr.findIndex(item => item.id === q.id) === idx);
 
   return {
     dsaQuestions: pickedDsa,

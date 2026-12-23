@@ -28,6 +28,11 @@ const ResumeAptitudeTestInterface = () => {
   const [submittingQ, setSubmittingQ] = useState(null);
   const [saveStatusMap, setSaveStatusMap] = useState({});
   const autosaveTimerRef = useRef({});
+  const revisionRef = useRef({});       // monotonic version per questionId
+  const latestDraftRef = useRef({});    // latest local text/code per questionId
+  const inFlightRef = useRef({});       // true while a save request is active for questionId
+  const pendingRef = useRef({});        // { [qId]: question } if newer edit arrived during save
+  const attemptIdRef = useRef(null);
 
   // SQL Sandbox state
   const [sqlDraft, setSqlDraft] = useState('');
@@ -51,6 +56,7 @@ const ResumeAptitudeTestInterface = () => {
   const [isFinished, setIsFinished] = useState(false);
   const [isSubmittingTest, setIsSubmittingTest] = useState(false);
   const [redirectCountdown, setRedirectCountdown] = useState(5);
+  const [hardwareBypassed, setHardwareBypassed] = useState(false);
 
   const cameraVideoRef = useRef(null);
   const proctorStartedRef = useRef(false);
@@ -77,7 +83,7 @@ const ResumeAptitudeTestInterface = () => {
     isHardwareLost,
     requestPermissions,
     stream: hardwareStream
-  } = useHardwareMonitor(!isFinished && !loading, { holdVideo: false });
+  } = useHardwareMonitor(!isFinished && !loading && !hardwareBypassed, { holdVideo: false });
 
   const [proctorFrameTs, setProctorFrameTs] = useState(Date.now());
   const [proctorFrameError, setProctorFrameError] = useState(false);
@@ -100,18 +106,19 @@ const ResumeAptitudeTestInterface = () => {
 
   // Start proctoring companion when session is active
   useEffect(() => {
-    if (!loading && !isFinished && attempt?.id && !proctorStartedRef.current) {
+    if (!loading && !isFinished && !hardwareBypassed && attempt?.id && !proctorStartedRef.current) {
       proctorStartedRef.current = true;
       startProctoring();
     }
-  }, [loading, isFinished, attempt?.id]);
+  }, [loading, isFinished, hardwareBypassed, attempt?.id]);
 
-  // Stop proctoring on finish
+  // Stop proctoring on finish or bypass
   useEffect(() => {
-    if (isFinished && proctorStartedRef.current) {
+    if ((isFinished || hardwareBypassed) && proctorStartedRef.current) {
+      proctorStartedRef.current = false;
       stopProctoring();
     }
-  }, [isFinished]);
+  }, [isFinished, hardwareBypassed]);
 
   const enterFullscreen = async () => {
     try {
@@ -182,6 +189,40 @@ const ResumeAptitudeTestInterface = () => {
         setSaveStatusMap(initialStatus);
         setCodeMap(initialCodes);
         setSubmitResults(initialSubmitResults);
+        attemptIdRef.current = data.attempt?.id || null;
+
+        // Seed latestDraftRef from server state (and restore any newer local backup)
+        const seededDrafts = { ...initialAnswers, ...initialCodes };
+        let localBackup = {};
+        try {
+          const raw = localStorage.getItem(`resume-aptitude-draft:${data.attempt?.id}`);
+          if (raw) localBackup = JSON.parse(raw) || {};
+        } catch { /* ignore storage errors */ }
+
+        Object.entries(localBackup).forEach(([qId, val]) => {
+          if (typeof val === 'string' && val.trim() && val !== seededDrafts[qId]) {
+            const q = (data.attempt?.questions || []).find(item => item.id === qId);
+            if (!q) return;
+            seededDrafts[qId] = val;
+            if (q.category === 'DSA_CODE') {
+              initialCodes[qId] = val;
+            } else {
+              initialAnswers[qId] = val;
+            }
+            initialStatus[qId] = 'unsaved';
+          }
+        });
+
+        latestDraftRef.current = seededDrafts;
+        setAnswersMap({ ...initialAnswers });
+        setCodeMap({ ...initialCodes });
+        setSaveStatusMap({ ...initialStatus });
+
+        // Initialize sqlDraft if first visible question is SQL
+        const firstQ = (data.visibleQuestions || data.attempt?.questions || [])[0];
+        if (firstQ?.category === 'SQL') {
+          setSqlDraft(seededDrafts[firstQ.id] || '');
+        }
       } catch (err) {
         if (mounted) {
           setError(err.response?.data?.message || 'Failed to initialize aptitude session');
@@ -195,52 +236,157 @@ const ResumeAptitudeTestInterface = () => {
     return () => { mounted = false; };
   }, [attemptId]);
 
-  // Save answer to server (for short-answer & SQL autosave)
-  const saveAnswerToServer = async (q, textValue) => {
-    if (!attempt?.id || !q) return;
-    if (q.category === 'DSA_CODE') return; // DSA handled separately
-    const answerToSave = textValue !== undefined ? textValue : (q.category === 'SQL' ? sqlDraft : (answersMap[q.id] || ''));
-    if (!answerToSave.trim()) return;
+  // Persist local draft backup so refreshes never lose unsaved typing
+  const persistLocalBackup = (qId, value) => {
+    const activeAttemptId = attemptIdRef.current || attempt?.id;
+    if (!activeAttemptId) return;
+    try {
+      const key = `resume-aptitude-draft:${activeAttemptId}`;
+      const existing = JSON.parse(localStorage.getItem(key) || '{}');
+      existing[qId] = value;
+      localStorage.setItem(key, JSON.stringify(existing));
+    } catch { /* ignore quota / private mode errors */ }
+  };
 
+  // Clear local draft backup once the test is finished
+  useEffect(() => {
+    if (!isFinished) return;
+    const activeAttemptId = attemptIdRef.current || attempt?.id;
+    if (activeAttemptId) {
+      try { localStorage.removeItem(`resume-aptitude-draft:${activeAttemptId}`); } catch {}
+    }
+    Object.values(autosaveTimerRef.current).forEach(clearTimeout);
+    autosaveTimerRef.current = {};
+  }, [isFinished, attempt?.id]);
+
+  // Cleanup pending debounce timers on unmount
+  useEffect(() => {
+    return () => {
+      Object.values(autosaveTimerRef.current).forEach(clearTimeout);
+    };
+  }, []);
+
+  // Keep SQL editor in sync whenever the active question changes (tab click, Prev, or Next)
+  useEffect(() => {
+    const activeQ = visibleQuestions[currentIdx];
+    if (activeQ?.category === 'SQL') {
+      const draft = latestDraftRef.current[activeQ.id] ?? answersMap[activeQ.id] ?? '';
+      setSqlDraft(draft);
+      setSqlExecResult(null);
+    }
+    // Intentionally only re-sync on question switch, never on save/refresh
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentIdx, visibleQuestions[currentIdx]?.id]);
+
+  // Serialized, revision-checked save (NEVER overwrites newer local typing with stale responses)
+  const saveAnswerToServer = async (q, textValue, { isAutosave = false } = {}) => {
+    const activeAttemptId = attemptIdRef.current || attempt?.id;
+    if (!activeAttemptId || !q) return;
+
+    const latestValue = textValue !== undefined
+      ? textValue
+      : (latestDraftRef.current[q.id] ?? (q.category === 'SQL' ? sqlDraft : q.category === 'DSA_CODE' ? (codeMap[q.id] || '') : (answersMap[q.id] || '')));
+
+    if (!latestValue || !latestValue.trim()) return;
+
+    // If a request is already in-flight for this question, queue a follow-up with the latest draft
+    if (inFlightRef.current[q.id]) {
+      pendingRef.current[q.id] = q;
+      return;
+    }
+
+    const sentRev = revisionRef.current[q.id] || 0;
+    inFlightRef.current[q.id] = true;
     setSaveStatusMap(prev => ({ ...prev, [q.id]: 'saving' }));
-    setSubmittingQ(q.id);
+    if (!isAutosave) setSubmittingQ(q.id);
 
     try {
-      await api.post(`/student/resume-aptitude/session/${attempt.id}/submit-answer`, {
+      await api.post(`/student/resume-aptitude/session/${activeAttemptId}/submit-answer`, {
         questionId: q.id,
-        studentAnswer: answerToSave
+        studentAnswer: latestValue
       });
 
-      setSaveStatusMap(prev => ({ ...prev, [q.id]: 'saved' }));
-      setAnswersMap(prev => ({ ...prev, [q.id]: answerToSave }));
+      // Only mark as 'saved' if the user hasn't typed anything newer while this save was in-flight
+      if ((revisionRef.current[q.id] || 0) === sentRev) {
+        setSaveStatusMap(prev => ({ ...prev, [q.id]: 'saved' }));
+      } else {
+        setSaveStatusMap(prev => ({ ...prev, [q.id]: 'unsaved' }));
+      }
 
-      // Refresh visible questions to update unlocked ladder levels
-      const res = await api.get(`/student/resume-aptitude/session/${attempt.id}`);
-      setVisibleQuestions(res.data.visibleQuestions || []);
-      setAttempt(res.data.attempt);
+      // Only refresh visibleQuestions for explicit Save or Project Ladder updates
+      if (!isAutosave || q.category === 'PROJECT_LADDER') {
+        const res = await api.get(`/student/resume-aptitude/session/${activeAttemptId}`);
+        setVisibleQuestions(res.data.visibleQuestions || []);
+        setAttempt(res.data.attempt);
+      }
     } catch (err) {
       console.error('Autosave error', err);
       setSaveStatusMap(prev => ({ ...prev, [q.id]: 'unsaved' }));
     } finally {
-      setSubmittingQ(null);
+      inFlightRef.current[q.id] = false;
+      if (!isAutosave) setSubmittingQ(null);
+
+      // Flush the latest draft immediately if newer edits arrived while saving
+      const queuedQ = pendingRef.current[q.id];
+      if (queuedQ) {
+        delete pendingRef.current[q.id];
+        if ((revisionRef.current[q.id] || 0) !== sentRev) {
+          saveAnswerToServer(queuedQ, undefined, { isAutosave: true });
+        }
+      }
     }
   };
 
-  // Explicit answer saving (no autosave)
-  const handleInputChange = (q, value) => {
-    setAnswersMap(prev => ({ ...prev, [q.id]: value }));
-    setSaveStatusMap(prev => ({ ...prev, [q.id]: 'unsaved' }));
+  // Debounced autosave scheduler (per question)
+  const scheduleAutosave = (q, value, delayMs = 1200) => {
+    if (!q?.id) return;
+    if (autosaveTimerRef.current[q.id]) {
+      clearTimeout(autosaveTimerRef.current[q.id]);
+    }
+    if (!value || !value.trim()) return;
+    autosaveTimerRef.current[q.id] = setTimeout(() => {
+      delete autosaveTimerRef.current[q.id];
+      saveAnswerToServer(q, undefined, { isAutosave: true });
+    }, delayMs);
   };
 
+  const flushQuestionAutosave = (q) => {
+    if (!q?.id) return;
+    if (autosaveTimerRef.current[q.id]) {
+      clearTimeout(autosaveTimerRef.current[q.id]);
+      delete autosaveTimerRef.current[q.id];
+      saveAnswerToServer(q, undefined, { isAutosave: true });
+    }
+  };
+
+  // Short-answer input with race-free debounced autosave
+  const handleInputChange = (q, value) => {
+    revisionRef.current[q.id] = (revisionRef.current[q.id] || 0) + 1;
+    latestDraftRef.current[q.id] = value;
+    persistLocalBackup(q.id, value);
+    setAnswersMap(prev => ({ ...prev, [q.id]: value }));
+    setSaveStatusMap(prev => ({ ...prev, [q.id]: 'unsaved' }));
+    scheduleAutosave(q, value);
+  };
+
+  // SQL input with race-free debounced autosave
   const handleSqlDraftChange = (q, value) => {
+    revisionRef.current[q.id] = (revisionRef.current[q.id] || 0) + 1;
+    latestDraftRef.current[q.id] = value;
+    persistLocalBackup(q.id, value);
     setSqlDraft(value);
     setAnswersMap(prev => ({ ...prev, [q.id]: value }));
     setSaveStatusMap(prev => ({ ...prev, [q.id]: 'unsaved' }));
+    scheduleAutosave(q, value);
   };
 
   const handleSubmitAnswer = async (q) => {
-    const studentAnswer = q.category === 'SQL' ? sqlDraft : (answersMap[q.id] || '');
-    await saveAnswerToServer(q, studentAnswer);
+    if (autosaveTimerRef.current[q.id]) {
+      clearTimeout(autosaveTimerRef.current[q.id]);
+      delete autosaveTimerRef.current[q.id];
+    }
+    const studentAnswer = latestDraftRef.current[q.id] ?? (q.category === 'SQL' ? sqlDraft : (answersMap[q.id] || ''));
+    await saveAnswerToServer(q, studentAnswer, { isAutosave: false });
   };
 
   // SQL Sandbox execution
@@ -265,10 +411,14 @@ const ResumeAptitudeTestInterface = () => {
     }
   };
 
-  // DSA Code: update code state only (autosave completely disabled)
+  // DSA Code: update code state + race-free debounced draft autosave
   const handleCodeChange = (q, value) => {
+    revisionRef.current[q.id] = (revisionRef.current[q.id] || 0) + 1;
+    latestDraftRef.current[q.id] = value;
+    persistLocalBackup(q.id, value);
     setCodeMap(prev => ({ ...prev, [q.id]: value }));
     setSaveStatusMap(prev => ({ ...prev, [q.id]: 'unsaved' }));
+    scheduleAutosave(q, value, 1500);
   };
 
   // DSA Code: Run against sample test cases
@@ -388,20 +538,24 @@ const ResumeAptitudeTestInterface = () => {
   const handleFinishTest = async () => {
     setIsSubmittingTest(true);
     try {
-      // Save current question if entered but not saved yet
-      const activeQ = visibleQuestions[currentIdx];
-      if (activeQ && activeQ.category !== 'DSA_CODE') {
-        const currentAns = activeQ.category === 'SQL' ? sqlDraft : (answersMap[activeQ.id] || '');
-        if (currentAns && currentAns.trim()) {
-          try {
-            await api.post(`/student/resume-aptitude/session/${attempt?.id}/submit-answer`, {
-              questionId: activeQ.id,
-              studentAnswer: currentAns
-            });
-          } catch (e) {}
-        }
-      }
-      await api.post(`/student/resume-aptitude/session/${attempt?.id}/submit`);
+      // Cancel pending debounce timers and flush any unsaved drafts before final submit
+      Object.values(autosaveTimerRef.current).forEach(clearTimeout);
+      autosaveTimerRef.current = {};
+
+      const activeAttemptId = attemptIdRef.current || attempt?.id;
+      const unsavedQuestions = visibleQuestions.filter(q => {
+        const val = latestDraftRef.current[q.id];
+        return saveStatusMap[q.id] === 'unsaved' && typeof val === 'string' && val.trim();
+      });
+
+      await Promise.all(unsavedQuestions.map(q =>
+        api.post(`/student/resume-aptitude/session/${activeAttemptId}/submit-answer`, {
+          questionId: q.id,
+          studentAnswer: latestDraftRef.current[q.id]
+        }).catch(() => {})
+      ));
+
+      await api.post(`/student/resume-aptitude/session/${activeAttemptId}/submit`);
       setIsFinished(true);
     } catch (err) {
       console.error('Submission failed', err);
@@ -733,8 +887,8 @@ const ResumeAptitudeTestInterface = () => {
               key={q.id}
               onClick={() => {
                 if (!isLocked) {
+                  flushQuestionAutosave(visibleQuestions[currentIdx]);
                   setCurrentIdx(idx);
-                  if (q.category === 'SQL') setSqlDraft(answersMap[q.id] || '');
                 }
               }}
               disabled={isLocked}
@@ -1116,7 +1270,10 @@ const ResumeAptitudeTestInterface = () => {
           {/* Navigation */}
           <div className="flex items-center justify-between pt-4 border-t border-border">
             <button
-              onClick={() => setCurrentIdx(Math.max(0, currentIdx - 1))}
+              onClick={() => {
+                flushQuestionAutosave(visibleQuestions[currentIdx]);
+                setCurrentIdx(Math.max(0, currentIdx - 1));
+              }}
               disabled={currentIdx === 0}
               className="px-4 py-2 rounded-xl border text-xs font-medium flex items-center gap-1 disabled:opacity-40"
             >
@@ -1128,7 +1285,10 @@ const ResumeAptitudeTestInterface = () => {
             </span>
 
             <button
-              onClick={() => setCurrentIdx(Math.min(visibleQuestions.length - 1, currentIdx + 1))}
+              onClick={() => {
+                flushQuestionAutosave(visibleQuestions[currentIdx]);
+                setCurrentIdx(Math.min(visibleQuestions.length - 1, currentIdx + 1));
+              }}
               disabled={currentIdx >= visibleQuestions.length - 1}
               className="px-4 py-2 rounded-xl bg-muted text-foreground hover:bg-muted/80 text-xs font-medium flex items-center gap-1 disabled:opacity-40"
             >
@@ -1139,7 +1299,7 @@ const ResumeAptitudeTestInterface = () => {
       )}
 
       {/* Floating Camera Proctoring Picture-in-Picture Feed */}
-      {!loading && !isFinished && (
+      {!loading && !isFinished && !hardwareBypassed && (
         <div className="fixed bottom-5 right-5 z-40 bg-zinc-950/90 border-2 border-primary/40 rounded-2xl p-2 shadow-2xl backdrop-blur-md w-44 md:w-52">
           <div className="relative aspect-video rounded-xl overflow-hidden bg-black flex items-center justify-center">
             {pythonProctorStatus === 'active' && !proctorFrameError ? (
@@ -1168,16 +1328,31 @@ const ResumeAptitudeTestInterface = () => {
               </div>
             )}
           </div>
-          <div className="mt-1.5 text-center">
+          <div className="mt-1.5 flex flex-col items-center gap-1.5">
             <p className="text-[10px] font-medium text-zinc-400 flex items-center justify-center gap-1">
               <ShieldCheck size={11} className="text-primary" /> Camera Proctor Active
             </p>
+            <button
+              type="button"
+              onClick={() => setHardwareBypassed(true)}
+              className="w-full py-1 px-2 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 text-[10px] font-semibold transition-all cursor-pointer"
+            >
+              Bypass Cam &amp; Audio
+            </button>
           </div>
         </div>
       )}
 
+      {/* Subtle indicator when camera & audio are bypassed */}
+      {!loading && !isFinished && hardwareBypassed && (
+        <div className="fixed bottom-5 right-5 z-40 px-3 py-1.5 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-600 dark:text-amber-300 text-[11px] font-semibold flex items-center gap-1.5 shadow-lg backdrop-blur-md">
+          <ShieldAlert size={13} />
+          <span>Cam &amp; Audio Bypassed</span>
+        </div>
+      )}
+
       {/* Hardware Lost Reconnect Modal */}
-      {isHardwareLost && !isFinished && (
+      {isHardwareLost && !isFinished && !hardwareBypassed && (
         <div className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex items-center justify-center p-4">
           <div className="bg-card border border-destructive/40 max-w-md w-full p-6 rounded-2xl shadow-2xl text-center space-y-4 animate-in fade-in zoom-in-95 duration-200">
             <div className="w-14 h-14 bg-destructive/10 text-destructive rounded-2xl flex items-center justify-center mx-auto">
@@ -1192,6 +1367,13 @@ const ResumeAptitudeTestInterface = () => {
               className="w-full py-3 bg-primary text-primary-foreground font-bold text-sm rounded-xl hover:bg-primary/90 transition-all shadow-md flex items-center justify-center gap-2 cursor-pointer"
             >
               Reconnect Hardware Devices
+            </button>
+            <button
+              type="button"
+              onClick={() => setHardwareBypassed(true)}
+              className="w-full py-2.5 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-700 dark:text-amber-300 font-bold text-sm rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <ShieldAlert size={16} /> Bypass Camera &amp; Audio
             </button>
           </div>
         </div>

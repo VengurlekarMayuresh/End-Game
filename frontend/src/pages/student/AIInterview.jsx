@@ -106,6 +106,23 @@ const AIInterview = () => {
   const [idProofUrl, setIdProofUrl] = useState(null);
   const hiddenCanvasRef = useRef(null);
   const fileInputRef = useRef(null);
+  const [hardwareBypassed, setHardwareBypassed] = useState(false);
+
+  const handleBypassHardware = () => {
+    setHardwareBypassed(true);
+    setMicPassed(true);
+    setCamPassed(true);
+    setCompletedSteps(prev => ({ ...prev, 2: true, 3: true, 4: true }));
+    if (camStream) {
+      camStream.getTracks().forEach(t => t.stop());
+      setCamStream(null);
+    }
+    if (micStream) {
+      micStream.getTracks().forEach(t => t.stop());
+      setMicStream(null);
+    }
+    setErrorMsg('');
+  };
 
   // Companion Python Proctoring Hook
   const effectiveAttemptId = candidateId || (user?.id ? `interview-${user.id}` : 'interview-session-active');
@@ -179,7 +196,7 @@ const AIInterview = () => {
   // Start proctoring on EMBEDDED live interview mode
   const proctorStartedRef = useRef(false);
   useEffect(() => {
-    if (viewMode === 'EMBEDDED') {
+    if (viewMode === 'EMBEDDED' && !hardwareBypassed) {
       if (!proctorStartedRef.current) {
         proctorStartedRef.current = true;
         startProctoring();
@@ -190,7 +207,7 @@ const AIInterview = () => {
         stopProctoring();
       }
     }
-  }, [viewMode]);
+  }, [viewMode, hardwareBypassed]);
 
   useEffect(() => {
     return () => {
@@ -468,10 +485,10 @@ const AIInterview = () => {
   };
 
   // ── SYSTEM CHECK PASS VALIDATORS ──
-  const step1Passed = Boolean(completedSteps[1] && pingMs !== null && downloadSpeed !== null);
+  const step1Passed = Boolean(hardwareBypassed || (completedSteps[1] && pingMs !== null && downloadSpeed !== null));
   const step2Passed = true; // Microphone compulsion removed for testing
-  const step3Passed = Boolean(completedSteps[3] && camPassed);
-  const step4Passed = Boolean(completedSteps[4] && calibUploaded && calibFaceBase64 && calibIdBase64);
+  const step3Passed = Boolean(hardwareBypassed || (completedSteps[3] && camPassed));
+  const step4Passed = Boolean(hardwareBypassed || (completedSteps[4] && calibUploaded && calibFaceBase64 && calibIdBase64));
   const step5Passed = Boolean(agreedToGuidelines);
   const mandatoryChecks = [step1Passed, step3Passed, step4Passed, step5Passed];
   const passedCheckCount = mandatoryChecks.filter(Boolean).length;
@@ -1096,12 +1113,27 @@ const AIInterview = () => {
           </p>
         </div>
 
-        <button
-          onClick={() => navigate('/student/tests')}
-          className="px-4 py-2 bg-card border border-border hover:bg-muted text-foreground font-semibold text-xs rounded-xl transition-all flex items-center gap-1.5 self-start md:self-auto"
-        >
-          <ArrowLeft size={14} /> Back
-        </button>
+        <div className="flex items-center gap-2 self-start md:self-auto flex-wrap">
+          {!hardwareBypassed ? (
+            <button
+              type="button"
+              onClick={handleBypassHardware}
+              className="px-3.5 py-2 bg-amber-500/15 border border-amber-500/40 hover:bg-amber-500/25 text-amber-700 dark:text-amber-300 font-bold text-xs rounded-xl transition-all flex items-center gap-1.5 cursor-pointer"
+            >
+              <ShieldAlert size={14} /> Bypass Cam &amp; Audio
+            </button>
+          ) : (
+            <span className="px-3 py-2 bg-amber-500/15 border border-amber-500/40 text-amber-700 dark:text-amber-300 font-bold text-xs rounded-xl flex items-center gap-1.5">
+              <CheckCircle2 size={14} /> Cam &amp; Audio Bypassed
+            </span>
+          )}
+          <button
+            onClick={() => navigate('/student/tests')}
+            className="px-4 py-2 bg-card border border-border hover:bg-muted text-foreground font-semibold text-xs rounded-xl transition-all flex items-center gap-1.5"
+          >
+            <ArrowLeft size={14} /> Back
+          </button>
+        </div>
       </div>
 
       {errorMsg && (
@@ -1681,14 +1713,14 @@ const AIInterview = () => {
                       step3Passed ? 'bg-emerald-500/5 border-emerald-500/20 text-emerald-600' : 'bg-destructive/5 border-destructive/20 text-destructive'
                     }`}>
                       <span className="font-bold">{step3Passed ? '✓' : '✕'}</span>
-                      <span>3. Camera Video: {step3Passed ? 'Verified (Webcam active)' : 'Pending (Confirm video in Step 3)'}</span>
+                      <span>3. Camera Video: {hardwareBypassed ? 'Bypassed (No cam required)' : step3Passed ? 'Verified (Webcam active)' : 'Pending (Confirm video in Step 3)'}</span>
                     </div>
 
                     <div className={`p-2.5 rounded-xl border flex items-center gap-2 ${
                       step4Passed ? 'bg-emerald-500/5 border-emerald-500/20 text-emerald-600' : 'bg-destructive/5 border-destructive/20 text-destructive'
                     }`}>
                       <span className="font-bold">{step4Passed ? '✓' : '✕'}</span>
-                      <span>4. Calibration: {step4Passed ? 'Verified (Saved to Cloudinary)' : 'Pending (Snap face & ID in Step 4)'}</span>
+                      <span>4. Calibration: {hardwareBypassed ? 'Bypassed' : step4Passed ? 'Verified (Saved to Cloudinary)' : 'Pending (Snap face & ID in Step 4)'}</span>
                     </div>
                   </div>
 
