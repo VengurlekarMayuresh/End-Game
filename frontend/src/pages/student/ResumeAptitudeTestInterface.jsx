@@ -41,6 +41,7 @@ const ResumeAptitudeTestInterface = () => {
 
   // DSA Code state per questionId
   const [codeMap, setCodeMap] = useState({});         // { [qId]: code string }
+  const [langMap, setLangMap] = useState({});         // { [qId]: 'python' | 'java' }
   const [runResults, setRunResults] = useState({});   // { [qId]: { sampleResults, samplePassed, sampleTotal } }
   const [submitResults, setSubmitResults] = useState({}); // { [qId]: { testCasesResult, isCorrect, sampleResults } }
   const [runningCode, setRunningCode] = useState(null);
@@ -178,12 +179,19 @@ const ResumeAptitudeTestInterface = () => {
           }
         });
 
-        // Set starter code for DSA questions not yet answered
+        // Set starter code & default language for DSA questions
+        const initialLangs = {};
         (data.attempt?.questions || []).forEach(q => {
-          if (q.category === 'DSA_CODE' && !initialCodes[q.id]) {
-            initialCodes[q.id] = q.starterCode || '';
+          if (q.category === 'DSA_CODE') {
+            initialLangs[q.id] = q.language === 'java' ? 'java' : 'python';
+            if (!initialCodes[q.id]) {
+              initialCodes[q.id] = initialLangs[q.id] === 'java'
+                ? (q.starterCodeJava || q.starterCode || '')
+                : (q.starterCodePython || q.starterCode || '');
+            }
           }
         });
+        setLangMap(initialLangs);
 
         setAnswersMap(initialAnswers);
         setSaveStatusMap(initialStatus);
@@ -421,16 +429,45 @@ const ResumeAptitudeTestInterface = () => {
     scheduleAutosave(q, value, 1500);
   };
 
+  const getSelectedLang = (q) => {
+    if (!q) return 'python';
+    return langMap[q.id] || (q.language === 'java' ? 'java' : 'python');
+  };
+
+  const getStarterForLang = (q, lang) => {
+    if (!q) return '';
+    if (lang === 'java') return q.starterCodeJava || q.starterCode || '';
+    return q.starterCodePython || q.starterCode || '';
+  };
+
+  const handleLanguageSwitch = (q, nextLang) => {
+    if (!q) return;
+    const prevLang = getSelectedLang(q);
+    if (prevLang === nextLang) return;
+    const currentCode = codeMap[q.id] || '';
+    const prevStarter = getStarterForLang(q, prevLang);
+    setLangMap(prev => ({ ...prev, [q.id]: nextLang }));
+    setRunResults(prev => ({ ...prev, [q.id]: null }));
+
+    // Replace with the new language's starter code if empty or still unmodified starter code
+    if (!currentCode.trim() || currentCode.trim() === prevStarter.trim()) {
+      const nextStarter = getStarterForLang(q, nextLang);
+      handleCodeChange(q, nextStarter);
+    }
+  };
+
   // DSA Code: Run against sample test cases
   const handleRunCode = async (q) => {
     const code = codeMap[q.id] || '';
     if (!code.trim()) return;
+    const language = getSelectedLang(q);
     setRunningCode(q.id);
     setRunResults(prev => ({ ...prev, [q.id]: null }));
     try {
       const { data } = await api.post(`/student/resume-aptitude/session/${attempt.id}/run-code`, {
         questionId: q.id,
-        code
+        code,
+        language
       });
       setRunResults(prev => ({ ...prev, [q.id]: data }));
     } catch (err) {
@@ -447,11 +484,13 @@ const ResumeAptitudeTestInterface = () => {
   const handleSubmitCode = async (q) => {
     const code = codeMap[q.id] || '';
     if (!code.trim()) return;
+    const language = getSelectedLang(q);
     setSubmittingCode(q.id);
     try {
       const { data } = await api.post(`/student/resume-aptitude/session/${attempt.id}/submit-code`, {
         questionId: q.id,
-        code
+        code,
+        language
       });
       setSubmitResults(prev => ({ ...prev, [q.id]: data }));
       setSaveStatusMap(prev => ({ ...prev, [q.id]: 'saved' }));
@@ -926,9 +965,9 @@ const ResumeAptitudeTestInterface = () => {
                 {currentQ.category === 'DSA_CODE' ? '💻 Code Challenge' : currentQ.category}
               </span>
               <span className="text-xs text-muted-foreground font-medium">Topic: {currentQ.topic}</span>
-              {currentQ.language && (
-                <span className="px-2 py-0.5 bg-secondary/20 text-secondary text-xs font-bold rounded-full uppercase">
-                  {currentQ.language}
+              {currentQ.category === 'DSA_CODE' && (
+                <span className="px-2 py-0.5 bg-primary/10 text-primary text-xs font-bold rounded-full uppercase">
+                  {getSelectedLang(currentQ)}
                 </span>
               )}
               {currentQ.level && (
@@ -1011,15 +1050,40 @@ const ResumeAptitudeTestInterface = () => {
 
               {/* Code Editor */}
               <div>
-                <div className="flex items-center justify-between mb-2">
-                  <label className="text-xs font-semibold uppercase tracking-wide text-muted-foreground flex items-center gap-1.5">
-                    <Code size={13} /> Your Solution ({(currentQ.language || 'python').toUpperCase()})
-                  </label>
+                <div className="flex items-center justify-between gap-3 flex-wrap mb-2">
+                  <div className="flex items-center gap-3">
+                    <label className="text-xs font-semibold uppercase tracking-wide text-muted-foreground flex items-center gap-1.5">
+                      <Code size={13} /> Your Solution
+                    </label>
+                    <div className="inline-flex items-center rounded-lg border border-border bg-muted/50 p-0.5">
+                      {[
+                        { id: 'python', label: 'Python' },
+                        { id: 'java', label: 'Java' }
+                      ].map(lang => {
+                        const active = getSelectedLang(currentQ) === lang.id;
+                        return (
+                          <button
+                            key={lang.id}
+                            type="button"
+                            onClick={() => handleLanguageSwitch(currentQ, lang.id)}
+                            className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-all cursor-pointer ${
+                              active
+                                ? 'bg-primary text-primary-foreground shadow-sm'
+                                : 'text-muted-foreground hover:text-foreground'
+                            }`}
+                          >
+                            {lang.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                   <div className="flex items-center gap-2">
                     <SaveStatusBadge qId={currentQ.id} />
                     <button
-                      onClick={() => setCodeMap(prev => ({ ...prev, [currentQ.id]: currentQ.starterCode || '' }))}
-                      className="text-xs text-muted-foreground hover:text-foreground flex items-center gap-1 transition-colors"
+                      type="button"
+                      onClick={() => handleCodeChange(currentQ, getStarterForLang(currentQ, getSelectedLang(currentQ)))}
+                      className="text-xs text-muted-foreground hover:text-foreground flex items-center gap-1 transition-colors cursor-pointer"
                       title="Reset to starter code"
                     >
                       <RotateCcw size={11} /> Reset

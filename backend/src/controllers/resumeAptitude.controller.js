@@ -465,7 +465,7 @@ const submitAnswer = async (req, res, next) => {
 const runDsaCode = async (req, res, next) => {
   try {
     const { attemptId } = req.params;
-    const { questionId, code } = req.body;
+    const { questionId, code, language: requestedLang } = req.body;
 
     let attempt = null;
     try {
@@ -492,7 +492,10 @@ const runDsaCode = async (req, res, next) => {
       return res.status(400).json({ message: 'Target question is not a DSA code question.' });
     }
 
-    const language = question.language || 'python';
+    const normalizedReqLang = String(requestedLang || '').toLowerCase();
+    const language = (normalizedReqLang === 'java' || normalizedReqLang === 'python')
+      ? normalizedReqLang
+      : (question.language || 'python');
     const sampleTestCases = question.sampleTestCases || [];
 
     // Run only visible sample test cases for "Run Code" feedback
@@ -534,7 +537,7 @@ const runDsaCode = async (req, res, next) => {
 const submitDsaCode = async (req, res, next) => {
   try {
     const { attemptId } = req.params;
-    const { questionId, code } = req.body;
+    const { questionId, code, language: requestedLang } = req.body;
 
     let attempt = null;
     try {
@@ -562,7 +565,10 @@ const submitDsaCode = async (req, res, next) => {
       return res.status(400).json({ message: 'Target question is not a DSA code question.' });
     }
 
-    const language = question.language || 'python';
+    const normalizedReqLang = String(requestedLang || '').toLowerCase();
+    const language = (normalizedReqLang === 'java' || normalizedReqLang === 'python')
+      ? normalizedReqLang
+      : (question.language || 'python');
 
     // Run 2 visible sample test cases first (for display)
     const sampleTestCases = question.sampleTestCases || [];
@@ -920,28 +926,34 @@ const assignSessionForCandidate = async (req, res, next) => {
     const skillExtraction = extractSkillGapAndTopics(student, jobDetails);
     const seedVal = (student.id ? String(student.id).split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 0) : 0) + Date.now();
 
-    // 2 DSA_CODE + 3 SQL + 2 Core CS (language auto-detected from resume)
+    // 2 DSA_CODE (1 EASY + 1 MEDIUM) + 3 SQL (EASY/MEDIUM) (supports both Python & Java)
     const bankSelection = selectJdFilteredQuestions(jobDetails, skillExtraction.coreTopics, seedVal, student);
 
-    // Shuffle the non-ladder block per candidate
+    // Dynamic Gemini LLM Generation for Project Ladder & Core CS based on Candidate Resume Projects & Target JD
+    const dynamicGen = await generateDynamicAssessment(student, jobDetails, skillExtraction.coreTopics);
+    const dynamicLadderQuestions = dynamicGen.ladderQuestions || generateProjectLadder(skillExtraction.coreTopics);
+    const dynamicCoreCsQuestions = (dynamicGen.coreCsQuestions && dynamicGen.coreCsQuestions.length > 0)
+      ? dynamicGen.coreCsQuestions
+      : bankSelection.coreCsQuestions;
+
+    // Shuffle the non-ladder block per candidate (2 DSA + 3 SQL + 2 Core CS = 7 questions)
     const shuffledNonLadder = shuffleWithSeed([
       ...bankSelection.dsaQuestions,
       ...bankSelection.sqlQuestions,
-      ...bankSelection.coreCsQuestions
+      ...dynamicCoreCsQuestions
     ], seedVal);
 
-    const projectLadderQuestions = generateProjectLadder(skillExtraction.coreTopics);
-
-    // Total: 7 bank + 8 ladder = 15 questions
+    // Total: 7 foundational practical questions + 8 dynamic Project Ladder questions = 15 questions
     const allQuestions = [
       ...shuffledNonLadder,
-      ...projectLadderQuestions
+      ...dynamicLadderQuestions
     ].slice(0, 15);
 
-
     const ladderState = {};
-    skillExtraction.coreTopics.forEach(topic => {
-      ladderState[topic] = { currentLevel: 1, maxReached: 1, stopped: false };
+    dynamicLadderQuestions.forEach(q => {
+      if (!ladderState[q.topic]) {
+        ladderState[q.topic] = { currentLevel: 1, maxReached: 1, stopped: false };
+      }
     });
 
     const durationMinutes = 45;
