@@ -1,17 +1,30 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { GoogleLogin } from '@react-oauth/google';
 import { useAuth } from '../contexts/AuthContext';
-import { Link, useNavigate } from 'react-router-dom';
-import { UserPlus } from 'lucide-react';
+import { Link, useNavigate, Navigate } from 'react-router-dom';
+import { UserPlus, Loader2, AlertCircle } from 'lucide-react';
 import api from '../lib/axios';
 
 const Register = () => {
-  const { login } = useAuth();
+  const { login, user } = useAuth();
   const navigate = useNavigate();
+  const [isSigningIn, setIsSigningIn] = useState(false);
+  const [error, setError] = useState('');
+
+  if (user) {
+    const path = user.role === 'RECRUITER' ? '/recruiter' : user.role === 'ADMIN' ? '/admin' : '/student';
+    return <Navigate to={path} replace />;
+  }
 
   const handleGoogleSuccess = async (credentialResponse) => {
+    setError('');
+    setIsSigningIn(true);
     try {
-      const { data } = await api.post('/auth/google', { token: credentialResponse.credential });
+      const { data } = await api.post(
+        '/auth/google',
+        { token: credentialResponse.credential },
+        { timeout: 15000 }
+      );
       login(data.user, data.accessToken);
 
       if (data.user.status === 'PENDING') {
@@ -19,8 +32,15 @@ const Register = () => {
       } else {
         navigate(`/${data.user.role.toLowerCase()}`);
       }
-    } catch (error) {
-      console.error('Registration Failed:', error);
+    } catch (err) {
+      console.error('Registration Failed:', err);
+      const message =
+        err.code === 'ECONNABORTED'
+          ? 'Sign-up is taking too long. Please check your connection and backend database, then try again.'
+          : err.response?.data?.message || 'Unable to create your account right now. Please try again.';
+      setError(message);
+    } finally {
+      setIsSigningIn(false);
     }
   };
 
@@ -35,16 +55,29 @@ const Register = () => {
         <h1 className="text-2xl font-bold mb-2">Create an Account</h1>
         <p className="text-muted-foreground mb-8">Join HireSense AI seamlessly with your Google Account.</p>
 
-        <div className="flex justify-center mb-6">
-          <GoogleLogin
-            onSuccess={handleGoogleSuccess}
-            onError={() => console.error('Google Registration Failed')}
-            useOneTap
-            shape="rectangular"
-            theme="outline"
-            size="large"
-            text="signup_with"
-          />
+        {error && (
+          <div className="mb-5 p-3 rounded-xl bg-destructive/10 border border-destructive/20 text-destructive text-sm flex items-start gap-2 text-left">
+            <AlertCircle size={16} className="shrink-0 mt-0.5" />
+            <span>{error}</span>
+          </div>
+        )}
+
+        <div className="flex flex-col items-center justify-center mb-6 min-h-[44px]">
+          {isSigningIn ? (
+            <div className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg border border-border bg-muted/50 text-sm font-medium text-foreground">
+              <Loader2 size={16} className="animate-spin text-primary" />
+              <span>Creating your account...</span>
+            </div>
+          ) : (
+            <GoogleLogin
+              onSuccess={handleGoogleSuccess}
+              onError={() => setError('Google sign-up popup failed or was cancelled.')}
+              shape="rectangular"
+              theme="outline"
+              size="large"
+              text="signup_with"
+            />
+          )}
         </div>
 
         <div className="mt-8 pt-6 border-t border-border">

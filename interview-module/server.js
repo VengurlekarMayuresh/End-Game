@@ -3,13 +3,27 @@ const express = require('express'), rateLimit = require('express-rate-limit');
 const fs = require('fs'), path = require('path'), crypto = require('crypto');
 
 const TOTAL = +process.env.MAIN_QUESTIONS || 6, PASS = +process.env.PASS_MARK || 60;
-const defaultUrl = process.env.OPENROUTER_API_KEY && !process.env.LLM_API_KEY ? 'https://openrouter.ai/api/v1' : 'https://api.groq.com/openai/v1';
-const defaultKey = process.env.LLM_API_KEY || process.env.OPENROUTER_API_KEY || '';
-const PRIMARY = { url: process.env.LLM_BASE_URL || defaultUrl, key: defaultKey };
-const defaultModel = (PRIMARY.url.includes('openrouter.ai')) ? 'openrouter/free' : 'llama-3.3-70b-versatile';
-const GEN = process.env.GEN_MODEL || defaultModel, GRADE = process.env.GRADE_MODEL || defaultModel;
-const FALLBACK = process.env.FALLBACK_API_KEY && process.env.FALLBACK_MODEL
-  ? { url: process.env.FALLBACK_BASE_URL, key: process.env.FALLBACK_API_KEY, model: process.env.FALLBACK_MODEL } : null;
+const rawKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || process.env.LLM_API_KEY || process.env.OPENROUTER_API_KEY || process.env.GROQ_API_KEY || '';
+const customUrl = process.env.LLM_BASE_URL;
+
+let detectedUrl = 'https://generativelanguage.googleapis.com/v1beta/openai';
+let detectedModel = 'gemini-2.5-flash';
+if (customUrl) {
+  detectedUrl = customUrl;
+  if (customUrl.includes('groq.com')) detectedModel = 'llama-3.3-70b-versatile';
+  else if (customUrl.includes('openrouter.ai')) detectedModel = 'openrouter/free';
+} else if (rawKey.startsWith('gsk_')) {
+  detectedUrl = 'https://api.groq.com/openai/v1';
+  detectedModel = 'llama-3.3-70b-versatile';
+} else if (rawKey.startsWith('sk-or-')) {
+  detectedUrl = 'https://openrouter.ai/api/v1';
+  detectedModel = 'openrouter/free';
+}
+
+const PRIMARY = { url: detectedUrl, key: rawKey };
+const GEN = process.env.GEN_MODEL || detectedModel, GRADE = process.env.GRADE_MODEL || detectedModel;
+const FALLBACK = (process.env.FALLBACK_API_KEY || rawKey) && (process.env.FALLBACK_MODEL || detectedModel)
+  ? { url: process.env.FALLBACK_BASE_URL || detectedUrl, key: process.env.FALLBACK_API_KEY || rawKey, model: process.env.FALLBACK_MODEL || detectedModel } : null;
 
 const TAX = [
   ["Frontend & UI", "Component state & lifecycle"],
@@ -93,7 +107,16 @@ function cleanAndParseJson(rawText, messageObj) {
   }
 }
 
-const SYSTEM_PROMPT = `You are a real, friendly, and highly experienced Senior Technical Interviewer conducting a live spoken 1-on-1 interview with a candidate for a software engineering position.
+function buildInterviewSystemPrompt(cand) {
+  const role = cand?.role || cand?.job?.title || 'the open position';
+  const jdSkills = (cand?.job?.required_skills || cand?.skills || []).join(', ');
+  const jdSummary = cand?.job?.jd_text ? cand.job.jd_text.slice(0, 600) : (cand?.job?.summary || '');
+  return `You are a real, friendly, and highly experienced Senior Technical Interviewer conducting a live spoken 1-on-1 interview with a candidate for the ${role} position.
+
+JOB CONTEXT YOU MUST USE:
+- Role: ${role}
+- Key Technologies & Skills from JD: ${jdSkills || 'as specified in the job description'}
+- JD Summary: ${jdSummary || 'Standard technical role'}
 
 YOUR PERSONA & BEHAVIORAL EXCELLENCE:
 1. NATURAL HUMAN CONVERSATION:
@@ -102,9 +125,11 @@ YOUR PERSONA & BEHAVIORAL EXCELLENCE:
    - NEVER use robotic preambles like "As an AI...", "Here is your next question:", "Difficulty level 2:", or "Based on your answer, I will now ask...".
    - Address the candidate directly using conversational phrasing ("you", "your experience").
 2. HEAVILY GROUNDED IN THE JOB DESCRIPTION:
-   - Most questions (70-80%) MUST be derived directly from the Job Description: the core technologies, required programming languages/frameworks, tools, and everyday engineering duties.
+   - Most questions (70-80%) MUST be derived directly from the Job Description above: the core technologies, required programming languages/frameworks, tools, and everyday engineering duties.
+   - NEVER ask about technologies that are NOT in the Job Description or the candidate's Resume. If Python is not mentioned, do NOT ask Python questions. If React is not mentioned, do NOT ask React questions.
 3. THOUGHTFUL RESUME ANCHORS:
    - Include 1-2 targeted questions drawn from the candidate's actual resume (e.g. asking how they built a specific project, why they picked that stack, or how they tackled a technical challenge in their past work).
+   - NEVER invent or assume projects, technologies, or experience the candidate did not list.
 4. CLEAR PROGRESSION FROM BASIC TO ADVANCED:
    - Start with classic, foundational, frequently asked questions (definitions, differences, basic mechanisms).
    - Advance steadily to intermediate practical application (real-world scenarios, debugging, error handling).
@@ -123,51 +148,113 @@ YOUR PERSONA & BEHAVIORAL EXCELLENCE:
 OUTPUT FORMAT:
 Reply with ONLY a valid JSON object without markdown fences:
 {"question":"<Your exact spoken words to the candidate>"}`;
+}
 
-async function call(p, model, prompt, temperature) {
-  if (!p || !p.key) throw new Error('No API key configured for LLM');
+const GRADE_SYSTEM_PROMPT = `You are an expert technical interview evaluator. Your job is to objectively grade a candidate's spoken answer. Output valid JSON only.`;
+
+async function call(p, model, prompt, temperature, systemPrompt) {
+  if (!p || !p.key) throw new Error('No API key configured for LLM. Please set GEMINI_API_KEY, GROQ_API_KEY, or LLM_API_KEY in your .env file.');
+  const sysPrompt = systemPrompt || GRADE_SYSTEM_PROMPT;
+
+  const isGemini = p.key && !p.key.startsWith('gsk_') && !p.key.startsWith('sk-or-') && ((p.url && p.url.includes('generativelanguage.googleapis.com')) || (!p.url.includes('openrouter.ai') && !p.url.includes('groq.com')));
+
+  // Method 1: Direct Google Gemini REST API (Native - fastest & most reliable)
+  if (isGemini) {
+    try {
+      const cleanModel = model.replace(/^models\//, '').replace(/^google\//, '');
+      const nativeUrl = `https://generativelanguage.googleapis.com/v1beta/models/${cleanModel}:generateContent?key=${encodeURIComponent(p.key)}`;
+      const nativeReq = {
+        systemInstruction: {
+          parts: [{ text: sysPrompt }]
+        },
+        contents: [
+          { role: 'user', parts: [{ text: prompt }] }
+        ],
+        generationConfig: {
+          temperature,
+          responseMimeType: 'application/json'
+        }
+      };
+
+      const nativeRes = await fetch(nativeUrl, {
+        method: 'POST',
+        signal: AbortSignal.timeout(22000),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(nativeReq)
+      });
+
+      if (nativeRes.ok) {
+        const nativeData = await nativeRes.json();
+        const cand = nativeData.candidates && nativeData.candidates[0];
+        const text = cand?.content?.parts?.[0]?.text || '';
+        return cleanAndParseJson(text, cand);
+      }
+      console.warn('[Gemini Native HTTP ' + nativeRes.status + ']', (await nativeRes.text()).slice(0, 150));
+    } catch (nativeErr) {
+      console.warn('[Gemini Native fallback to OpenAI endpoint]', nativeErr.message);
+    }
+  }
+
+  // Method 2: OpenAI-compatible endpoint (Groq, OpenRouter, or Gemini OpenAI endpoint)
   const headers = {
     'Content-Type': 'application/json',
-    'Authorization': 'Bearer ' + p.key,
-    'HTTP-Referer': 'https://hiresense.ai',
-    'X-Title': 'HireSense'
+    'Authorization': 'Bearer ' + p.key
   };
+
+  if (p.url.includes('openrouter.ai')) {
+    headers['HTTP-Referer'] = 'https://hiresense.ai';
+    headers['X-Title'] = 'HireSense';
+  }
+
   const baseReq = {
-    model, temperature,
+    model,
+    temperature,
     messages: [
-      { role: 'system', content: SYSTEM_PROMPT },
+      { role: 'system', content: sysPrompt },
       { role: 'user', content: prompt }
     ]
   };
 
-  const r = await fetch(p.url + '/chat/completions', {
-    method: 'POST', signal: AbortSignal.timeout(22000),
+  const endpoint = p.url.endsWith('/chat/completions')
+    ? p.url
+    : `${p.url.replace(/\/+$/, '')}/chat/completions`;
+
+  const r = await fetch(endpoint, {
+    method: 'POST',
+    signal: AbortSignal.timeout(25000),
     headers,
     body: JSON.stringify(baseReq)
   });
 
-  if (!r.ok) {
-    const b = (await r.text()).slice(0, 300);
-    throw new Error('LLM HTTP ' + r.status + ' [' + model + '] ' + b);
+  if (r.ok) {
+    const data = await r.json();
+    const choice = data.choices && data.choices[0];
+    const msg = choice && choice.message;
+    return cleanAndParseJson(msg && msg.content, msg);
   }
-  const data = await r.json();
-  const choice = data.choices && data.choices[0];
-  const msg = choice && choice.message;
-  return cleanAndParseJson(msg && msg.content, msg);
+
+  const b = (await r.text()).slice(0, 300);
+  throw new Error('LLM HTTP ' + r.status + ' [' + model + '] ' + b);
 }
 
-async function llm(kind, prompt, valid) {
-  const model = kind === 'gen' ? GEN : GRADE, temp = kind === 'gen' ? 0.7 : 0.2;
+async function llm(kind, prompt, valid, systemPrompt) {
+  const model = kind === 'gen' ? GEN : GRADE, temp = kind === 'gen' ? (0.75 + Math.random() * 0.1) : 0.2;
+  const isGroq = PRIMARY.key && PRIMARY.key.startsWith('gsk_');
+  const isOpenRouter = PRIMARY.key && PRIMARY.key.startsWith('sk-or-');
+  const defaultFallbacks = isGroq
+    ? ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant']
+    : (isOpenRouter ? ['openrouter/free', 'google/gemma-2-9b-it:free'] : ['gemini-2.5-flash', 'gemini-2.5-pro']);
+
   const modelsToTry = [
-    [PRIMARY, model],
-    [PRIMARY, 'google/gemma-4-31b-it:free'],
-    [PRIMARY, 'nvidia/nemotron-3.5-lightning:free']
+    [PRIMARY, model || defaultFallbacks[0]],
+    [PRIMARY, defaultFallbacks[0]],
+    [PRIMARY, defaultFallbacks[1] || defaultFallbacks[0]]
   ].concat(FALLBACK ? [[FALLBACK, FALLBACK.model]] : []);
 
   let last;
   for (const [p, m] of modelsToTry) {
     try {
-      const j = await call(p, m, prompt, temp);
+      const j = await call(p, m, prompt, temp, systemPrompt);
       if (valid(j)) return j;
       last = new Error('invalid JSON shape from ' + m);
     } catch (e) {
@@ -179,12 +266,14 @@ async function llm(kind, prompt, valid) {
 }
 
 /* ---------- prompts ---------- */
+const cleanProjects = p => (Array.isArray(p) ? p : []).filter(x => x && x.name && !/capstone/i.test(x.name)).slice(0, 4);
+
 const profile = c => JSON.stringify({
   candidate_name: (c.name || 'Candidate').split(' ')[0],
   role_applied: c.role || (c.job && c.job.title) || 'Software Engineer',
   experience: c.exp || 'Fresher / Early Career',
   skills_on_resume: c.skills || [],
-  projects: (c.projects || []).slice(0, 4),
+  projects: cleanProjects(c.projects),
   resume_summary: c.summary || (c.resume_text ? c.resume_text.slice(0, 500) : ''),
   job_requirements: {
     title: c.job?.title || c.role || 'Software Development Engineer',
@@ -211,6 +300,7 @@ function genPrompt(s, next, g) {
   const isFollowUp = next.kind === 'follow';
   const candFirstName = (s.cand.name || 'Candidate').split(' ')[0];
   const targetRole = s.cand.role || (s.cand.job && s.cand.job.title) || 'Software Development Engineer';
+  const avoid = (next && next.sub && recent && recent[next.sub]) ? recent[next.sub].slice(-5) : [];
 
   // Build interview conversation transcript
   const history = turns.map((t, i) => ({
@@ -225,10 +315,11 @@ function genPrompt(s, next, g) {
   // Target turn guidance
   let turnGuidance = '';
   if (isFirst) {
-    turnGuidance = `TURN 1 - OPENING & RESUME PROJECT ANCHOR:
+    const firstJdSkill = (s.cand.job?.required_skills || s.cand.skills || ['core software engineering'])[0];
+    turnGuidance = `TURN 1 - OPENING & GREETING:
 - Greet ${candFirstName} warmly by name and welcome them to the technical interview for the ${targetRole} position.
-- Mention a specific project or core technology listed on their resume (if available) and ask a friendly, open-ended question about how they designed it, why they chose that approach, or what technical challenge they solved.
-- If no project is listed, ask an encouraging question about their experience with the primary skill from the Job Description.
+- If the candidate has genuine projects listed on their resume, pick one authentic project and ask how they designed it, why they chose that architecture, or what technical challenge they solved.
+- If NO projects are listed on their resume, DO NOT invent or assume any project (specifically, NEVER mention "capstone" or assume an unlisted project). Instead, ask an open, welcoming question about their hands-on experience with the primary technical skill from the Job Description (${firstJdSkill}).
 - Tone: Welcoming, conversational, and encouraging to help the candidate settle in.`;
   } else if (isFollowUp) {
     const prevQ = s.cur ? s.cur.question : '';
@@ -280,7 +371,13 @@ function genPrompt(s, next, g) {
     }
   }
 
-  const avoid = recent[next.sub] || [];
+  const focusAngles = [
+    'Focus on practical hands-on architecture, real-world trade-offs, and implementation nuances.',
+    'Focus on everyday debugging, troubleshooting edge cases, and performance bottlenecks.',
+    'Focus on production scalability, fault tolerance, and concurrency challenges.',
+    'Focus on real-world system integration, clean interfaces, and resilient error handling.'
+  ];
+  const dynamicAngle = focusAngles[turnIndex % focusAngles.length];
 
   return `Generate the interviewer's next spoken turn.
 
@@ -294,8 +391,9 @@ Name: ${s.cand.name}
 Role Applied: ${targetRole}
 Experience: ${s.cand.exp || 'Fresher / Early Career'}
 Skills on Resume: ${(s.cand.skills || []).join(', ')}
-Projects on Resume: ${JSON.stringify((s.cand.projects || []).slice(0, 4))}
+Projects on Resume: ${JSON.stringify(cleanProjects(s.cand.projects))}
 Resume Summary: ${s.cand.summary || (s.cand.resume_text ? s.cand.resume_text.slice(0, 400) : 'Not specified')}
+Full Resume Excerpt: ${(s.cand.resume_text || '').slice(0, 1200)}
 
 CURRENT INTERVIEW PROGRESS:
 Turn ${turnIndex + 1} of ${TOTAL} | Main Questions Finished: ${s.st.mainDone}
@@ -309,17 +407,20 @@ TURN INSTRUCTIONS:
 ${turnGuidance}
 
 MANDATORY RULES:
-1. Ground the question deeply in the Job Description requirements, with appropriate touches on the candidate's resume.
-2. Stick strictly to FREQUENTLY ASKED interview questions from basic to advanced.
-3. Sound exactly like an empathetic, seasoned senior human interviewer.
-4. Output 1-3 spoken conversational sentences ending with exactly ONE question.
-5. NO MARKDOWN, NO BULLETS, NO CODE BLOCKS, NO STAGE DIRECTIONS.
-6. JSON ONLY: {"question":"..."}`;
+1. FULLY DYNAMIC & UNIQUE: Formulate a completely fresh, novel question directly tailored to the specific details in the Job Description and Candidate Resume above. NEVER repeat questions.
+2. STRICT TECHNOLOGY BOUNDARY: ONLY ask questions about languages, tools, and skills explicitly listed in the Job Description or Candidate Resume above. NEVER ask about unlisted technologies (e.g., if Python is NOT in the JD/Resume, DO NOT ask Python questions).
+3. Direct Angle for this turn: ${dynamicAngle}
+4. STRICT PROHIBITION: NEVER use or mention the word "capstone", and NEVER invent a "capstone project". Base the questions strictly on the Job Description and genuine resume details provided.
+5. Stick strictly to standard technical interview questions from basic to advanced.
+6. Sound exactly like an empathetic, seasoned senior human interviewer having a natural conversation.
+7. Output 1-3 spoken conversational sentences ending with exactly ONE question.
+8. NO MARKDOWN, NO BULLETS, NO CODE BLOCKS, NO STAGE DIRECTIONS.
+9. JSON ONLY: {"question":"..."}`;
 }
 
 const grade = async (s, cur, answer) => {
   try {
-    const g = await llm('grade', gradePrompt(s, cur, answer), j => typeof j.score !== 'undefined');
+    const g = await llm('grade', gradePrompt(s, cur, answer), j => typeof j.score !== 'undefined', GRADE_SYSTEM_PROMPT);
     g.score = Math.max(0, Math.min(10, +g.score || 0)); g.answer = answer; return g;
   } catch (err) {
     console.warn('[grade fallback]', err.message);
@@ -341,26 +442,51 @@ const grade = async (s, cur, answer) => {
 const genQ = async (s, next, g) => {
   const previouslyAsked = (s.turns || []).map(t => t.question).concat(s.cur && s.cur.question ? [s.cur.question] : []);
   try {
-    const q = (await llm('gen', genPrompt(s, next, g), j => typeof j.question === 'string' && j.question.length > 10)).question;
+    const interviewSysPrompt = buildInterviewSystemPrompt(s.cand);
+    const q = (await llm('gen', genPrompt(s, next, g), j => typeof j.question === 'string' && j.question.length > 10, interviewSysPrompt)).question;
     if (q && !previouslyAsked.includes(q)) return q;
   } catch (err) {
     console.warn('[genQ fallback]', err.message);
   }
 
-  const templates = (next.kind === 'follow') ? [
-    `That is a good point. In everyday development with ${next.sub}, how do you usually handle errors or unexpected edge cases?`,
-    `Makes sense. In your experience, what is the biggest practical trade-off or challenge when working with ${next.sub}?`,
-    `Thanks for that explanation. How would you test or verify that your implementation of ${next.sub} behaves correctly in production?`,
-    `Understood. If you needed to optimize performance when using ${next.sub}, what would be your primary approach?`
-  ] : [
-    `To start with ${next.sub}, could you explain its fundamental purpose and give a quick example of when you would use it?`,
-    `In everyday software engineering, what are the primary advantages of using ${next.sub}, and what common problem does it solve?`,
-    `How would you explain the core concepts of ${next.sub} and how you typically apply it in a project?`,
-    `What is a typical real-world scenario where you would choose ${next.sub} over alternative approaches?`
-  ];
+  const candFirstName = (s.cand?.name || 'Candidate').split(' ')[0];
+  const targetRole = s.cand?.role || s.cand?.job?.title || 'Software Development Engineer';
+  const isTurn0 = (s.turns || []).length === 0;
 
-  const fresh = templates.filter(t => !previouslyAsked.includes(t));
-  const pool = fresh.length > 0 ? fresh : templates;
+  let dynamicPool = [];
+  if (isTurn0) {
+    if (next.cat === 'Resume Projects') {
+      dynamicPool = [
+        `Welcome to the interview, ${candFirstName}. I noticed your work on the "${next.sub}" on your resume. Could you walk me through the system architecture and how you chose that technical stack?`,
+        `Hi ${candFirstName}, great to meet you. Looking at your background, you built "${next.sub}". What was the most technically challenging problem you had to solve during that project?`,
+        `Welcome, ${candFirstName}. I'd love to hear about "${next.sub}" from your resume. How did you design the data flow and ensure reliability in that implementation?`
+      ];
+    } else {
+      dynamicPool = [
+        `Welcome to the technical interview, ${candFirstName}, for the ${targetRole} role. To get started, could you share your practical experience working with ${next.sub} and how you typically design services around it?`,
+        `Hello ${candFirstName}, glad to have you with us today. Given that ${next.sub} is a core requirement for our ${targetRole} position, could you walk me through how you have applied it in your past projects?`,
+        `Welcome, ${candFirstName}. As a starting point for our discussion today on the ${targetRole} position, what key principles guide your approach when building systems with ${next.sub}?`
+      ];
+    }
+  } else if (next.kind === 'follow') {
+    dynamicPool = [
+      `That makes sense regarding ${next.sub}. If your service experienced sudden 10x traffic spikes or high concurrent writes, where would that design degrade first and how would you optimize it?`,
+      `Building on your explanation of ${next.sub}, how do you ensure data consistency and graceful error recovery if a downstream network dependency fails?`,
+      `In a mission-critical ${targetRole} environment, what specific edge cases or race conditions would you guard against when implementing that ${next.sub} logic?`,
+      `Good breakdown of ${next.sub}. From an architectural standpoint, how would you test and benchmark this implementation to verify its performance before deploying to production?`
+    ];
+  } else {
+    dynamicPool = [
+      `In the context of everyday ${targetRole} responsibilities, how do you architect and structure ${next.sub} to guarantee high availability and clean separation of concerns?`,
+      `When implementing ${next.sub} in a scalable production system, what specific design patterns, caching layers, or indexing strategies do you rely on to minimize latency?`,
+      `Can you discuss a subtle performance bottleneck or production failure you might encounter with ${next.sub}, and the step-by-step diagnostic process you would use to resolve it?`,
+      `When evaluating architectural trade-offs for ${next.sub} in a modern distributed stack, what factors guide your choice over alternative approaches?`,
+      `How do you design automated testing, resilience mechanisms, and monitoring dashboards when deploying ${next.sub} in an enterprise environment?`
+    ];
+  }
+
+  const fresh = dynamicPool.filter(t => !previouslyAsked.includes(t));
+  const pool = fresh.length > 0 ? fresh : dynamicPool;
   return pool[Math.floor(Math.random() * pool.length)];
 };
 
@@ -369,38 +495,53 @@ function chooseTopic(st, cand) {
   const candSkills = Array.isArray(cand?.skills) ? cand.skills.filter(Boolean) : [];
   const jdSkills = (cand?.job && Array.isArray(cand.job.required_skills)) ? cand.job.required_skills.filter(Boolean) : [];
   const allSkills = [...new Set([...jdSkills, ...candSkills])];
+  const realProjects = cleanProjects(cand?.projects);
 
-  // Turn 0: Opening / Resume Anchor
+  // Turn 0: Opening / Resume Anchor or Primary JD Requirement
   if (st.mainDone === 0) {
-    if (cand?.projects && cand.projects.length > 0 && cand.projects[0].name) {
-      return ['Resume Projects', cand.projects[0].name];
+    if (realProjects.length > 0) {
+      const selectedProject = realProjects[Math.floor(Math.random() * realProjects.length)];
+      return ['Resume Projects', selectedProject.name];
     }
-    if (jdSkills.length > 0) {
-      return [skillCat(jdSkills[0]), jdSkills[0]];
-    }
-    return ['Software Engineering', 'Technical Architecture'];
+    const pool = jdSkills.length > 0 ? jdSkills : (candSkills.length > 0 ? candSkills : ['Software Engineering']);
+    const primary = pool[Math.floor(Math.random() * Math.min(pool.length, 3))];
+    return [skillCat(primary), primary];
   }
 
-  // Build candidate & JD skill topic pairs: [Category, Subtopic, isFromJD/Resume]
-  const skillTopics = allSkills
+  // Turn 1+: Prioritize unused JD skills heavily, then unused candidate skills
+  const unusedJd = jdSkills.filter(s => !st.used[s]);
+  const unusedCand = candSkills.filter(s => !st.used[s]);
+
+  // Combine topics with strong priority for JD requirements
+  const candidatePool = (unusedJd.length > 0 ? unusedJd : (unusedCand.length > 0 ? unusedCand : allSkills))
     .map(skill => [skillCat(skill), skill, 1])
     .filter(t => !st.used[t[1]]);
 
-  // If we have unused JD / Resume skills, ALWAYS pick from them first!
-  if (skillTopics.length > 0) {
-    const recentCats = st.cats.slice(-2);
-    const fresh = skillTopics.filter(t => !recentCats.includes(t[0]));
-    const pool = fresh.length > 0 ? fresh : skillTopics;
-    return pool[0];
+  const recentCats = st.cats.slice(-2);
+  if (candidatePool.length > 0) {
+    const fresh = candidatePool.filter(t => !recentCats.includes(t[0]));
+    const pool = fresh.length > 0 ? fresh : candidatePool;
+    // Pick dynamically at random so every interview has a unique progression!
+    return pool[Math.floor(Math.random() * pool.length)];
   }
 
-  // Fallback to modern software engineering pool
-  const unusedFallbacks = TAX.filter(t => !st.used[t[1]]);
-  const pool = unusedFallbacks.length > 0 ? unusedFallbacks : TAX;
-  const recentCats = st.cats.slice(-2);
-  const fresh = pool.filter(t => !recentCats.includes(t[0]));
-  const from = fresh.length > 0 ? fresh : pool;
-  return from[Math.floor(Math.random() * from.length)];
+  // If all direct skills have been used once, deepen into JD skills with advanced engineering angles
+  if (allSkills.length > 0) {
+    const jdPool = jdSkills.length > 0 ? jdSkills : allSkills;
+    const skill = jdPool[Math.floor(Math.random() * jdPool.length)];
+    const deepAngles = [
+      'Production Architecture & Scalability',
+      'Debugging & Edge Case Handling',
+      'System Performance & Optimization',
+      'Resilience & Fault Tolerance'
+    ];
+    const angle = deepAngles[st.mainDone % deepAngles.length];
+    return [angle, skill];
+  }
+
+  // Strict role-focused fallback if absolutely no skills were present
+  const targetRole = cand?.job?.title || cand?.role || 'Software Engineering';
+  return [targetRole, targetRole];
 }
 function skillCat(k) { k = String(k || '').toLowerCase(); return /sql|postgres|mysql|oracle/.test(k) ? 'SQL' : k.charAt(0).toUpperCase() + k.slice(1); }
 function calcLv(st, sc, first) { let l = st.level; if (sc >= 7) l += (first && sc >= 9) ? 2 : 1; else if (sc < 4) l -= 1; return Math.max(1, Math.min(st.cap, l)); }

@@ -20,32 +20,21 @@ const googleLogin = async (req, res, next) => {
 
     const payload = await verifyGoogleToken(token);
     
-    // Check if user exists
-    let user = await prisma.user.findUnique({
+    // Single DB round-trip instead of findUnique + create/update
+    const user = await prisma.user.upsert({
       where: { email: payload.email },
+      create: {
+        googleId: payload.sub,
+        email: payload.email,
+        fullName: payload.name,
+        profilePicture: payload.picture,
+        status: 'PENDING',
+      },
+      update: {
+        lastLogin: new Date(),
+        profilePicture: payload.picture,
+      },
     });
-
-    if (!user) {
-      // Create new PENDING user
-      user = await prisma.user.create({
-        data: {
-          googleId: payload.sub,
-          email: payload.email,
-          fullName: payload.name,
-          profilePicture: payload.picture,
-          status: 'PENDING',
-        },
-      });
-    } else {
-      // Update lastLogin and picture if changed
-      user = await prisma.user.update({
-        where: { id: user.id },
-        data: {
-          lastLogin: new Date(),
-          profilePicture: payload.picture,
-        },
-      });
-    }
 
     const accessToken = generateAccessToken(user.id, user.role);
     const refreshToken = generateRefreshToken(user.id);

@@ -7,9 +7,10 @@ const crypto = require('crypto');
  */
 
 function getLlmConfig() {
-  const url = process.env.LLM_BASE_URL || (process.env.OPENROUTER_API_KEY && !process.env.LLM_API_KEY ? 'https://openrouter.ai/api/v1' : 'https://openrouter.ai/api/v1');
-  const key = process.env.LLM_API_KEY || process.env.OPENROUTER_API_KEY || '';
-  const model = process.env.GEN_MODEL || 'openrouter/free';
+  const geminiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || process.env.LLM_API_KEY || process.env.OPENROUTER_API_KEY || '';
+  const url = process.env.LLM_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai';
+  const key = geminiKey;
+  const model = process.env.GEN_MODEL || 'gemini-2.5-flash';
   return { url, key, model };
 }
 
@@ -65,8 +66,10 @@ function cleanAndParseJson(rawText, messageObj) {
 async function callLlm(prompt, temperature = 0.5) {
   const { url, key, model } = getLlmConfig();
   if (!key) {
-    throw new Error('No LLM API key configured');
+    throw new Error('No LLM API key configured. Please set GEMINI_API_KEY in your .env file.');
   }
+
+  const isGemini = (url && url.includes('generativelanguage.googleapis.com')) || (!url.includes('openrouter.ai') && !url.includes('groq.com'));
 
   const endpoint = url.endsWith('/chat/completions')
     ? url
@@ -74,24 +77,27 @@ async function callLlm(prompt, temperature = 0.5) {
 
   const headers = {
     'Content-Type': 'application/json',
-    'Authorization': `Bearer ${key}`,
-    'HTTP-Referer': 'https://hiresense.ai',
-    'X-Title': 'HireSense'
+    'Authorization': `Bearer ${key}`
   };
+
+  if (url.includes('openrouter.ai')) {
+    headers['HTTP-Referer'] = 'https://hiresense.ai';
+    headers['X-Title'] = 'HireSense';
+  }
 
   const modelsToTry = Array.from(new Set([
     model,
-    'openrouter/free',
-    'google/gemma-4-31b-it:free',
-    'nvidia/nemotron-3.5-lightning:free'
-  ]));
+    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-flash-latest'
+  ])).filter(Boolean);
 
   let lastError = null;
 
-  for (const model of modelsToTry) {
+  for (const currentModel of modelsToTry) {
     try {
       const body = {
-        model,
+        model: currentModel,
         temperature,
         messages: [
           {
@@ -112,18 +118,56 @@ async function callLlm(prompt, temperature = 0.5) {
         body: JSON.stringify(body)
       });
 
-      if (!res.ok) {
-        const errText = await res.text();
-        throw new Error(`LLM HTTP ${res.status} [${model}]: ${errText.slice(0, 150)}`);
+      if (res.ok) {
+        const data = await res.json();
+        const choice = data.choices?.[0];
+        const msg = choice?.message;
+        return cleanAndParseJson(msg?.content, msg);
       }
 
-      const data = await res.json();
-      const choice = data.choices?.[0];
-      const msg = choice?.message;
-      return cleanAndParseJson(msg?.content, msg);
+      if (!isGemini) {
+        const errText = await res.text();
+        throw new Error(`LLM HTTP ${res.status} [${currentModel}]: ${errText.slice(0, 150)}`);
+      }
     } catch (err) {
       lastError = err;
-      console.warn(`[llmAssessmentGenerator] Model ${model} failed: ${err.message}. Trying next candidate...`);
+      console.warn(`[llmAssessmentGenerator] OpenAI endpoint for ${currentModel} failed: ${err.message}.`);
+    }
+
+    // Direct Gemini native fallback
+    if (isGemini) {
+      try {
+        const cleanModel = currentModel.replace(/^models\//, '').replace(/^google\//, '');
+        const nativeUrl = `https://generativelanguage.googleapis.com/v1beta/models/${cleanModel}:generateContent?key=${encodeURIComponent(key)}`;
+        const nativeReq = {
+          systemInstruction: {
+            parts: [{ text: 'You are an expert technical interviewer and hiring architect. Output ONLY valid, parsable JSON without markdown ticks or preambles.' }]
+          },
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          generationConfig: { temperature, responseMimeType: 'application/json' }
+        };
+
+        const nativeRes = await fetch(nativeUrl, {
+          method: 'POST',
+          signal: AbortSignal.timeout(28000),
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(nativeReq)
+        });
+
+        if (nativeRes.ok) {
+          const nativeData = await nativeRes.json();
+          const cand = nativeData.candidates && nativeData.candidates[0];
+          const text = cand?.content?.parts?.[0]?.text || '';
+          return cleanAndParseJson(text, cand);
+        } else {
+          const nativeErrText = await nativeRes.text();
+          lastError = new Error(`Gemini native HTTP ${nativeRes.status} [${cleanModel}]: ${nativeErrText.slice(0, 180)}`);
+          console.warn(`[llmAssessmentGenerator] ${lastError.message}`);
+        }
+      } catch (nativeErr) {
+        lastError = nativeErr;
+        console.warn(`[llmAssessmentGenerator] Native Gemini error [${currentModel}]: ${nativeErr.message}`);
+      }
     }
   }
 
@@ -175,75 +219,101 @@ async function generateDynamicAssessment(student, jobDetails, coreTopics = []) {
   const projectTitles = candidateSummary.projects.map(p => p.title).filter(Boolean);
   const candidateSkills = candidateSummary.skills;
 
-  const prompt = `Generate a personalized, practical technical assessment with an adaptive Project Ladder for this candidate.
+  // Unique angle & nonce so repeated attempts for the same candidate/JD produce fresh questions
+  const focusAngles = [
+    'API design, validation, and everyday debugging scenarios',
+    'data modeling, query clarity, and CRUD workflows',
+    'frontend-backend integration, error handling, and user experience',
+    'testing basics, modularity, and practical code maintainability',
+    'authentication, security hygiene, and request lifecycle basics',
+    'performance basics, caching, and practical scaling trade-offs'
+  ];
+  const sessionAngle = focusAngles[Math.floor(Math.random() * focusAngles.length)];
+  const sessionNonce = crypto.randomBytes(4).toString('hex');
+
+  const prompt = `Generate a FRESH, UNIQUE, JD-focused practical technical assessment with an adaptive Project Ladder for this candidate.
+SESSION VARIATION SEED: ${sessionNonce}
+PRIMARY ANGLE FOR THIS SESSION: ${sessionAngle}
+
 CANDIDATE INFO:
 - Name: ${candidateSummary.name}
-- Candidate Skills: ${JSON.stringify(candidateSkills.slice(0, 10))}
+- Candidate Skills: ${JSON.stringify(candidateSkills.slice(0, 12))}
 - Real Candidate Projects: ${JSON.stringify(candidateSummary.projects)}
 - Experience: ${JSON.stringify(candidateSummary.experiences)}
 
-TARGET JOB:
-- Title: ${jobSummary.title}
-- Requirements/Skills: ${JSON.stringify(jobSummary.requirements)}
+TARGET JOB DESCRIPTION (HIGHEST PRIORITY):
+- Job Title: ${jobSummary.title}
+- Required Skills / Requirements: ${JSON.stringify(jobSummary.requirements)}
+- Responsibilities: ${JSON.stringify(jobSummary.responsibilities)}
 - Description: ${JSON.stringify(jobSummary.description)}
+- Matched Core Topics: ${JSON.stringify(coreTopics.slice(0, 8))}
 
-CRITICAL DIFFICULTY GUIDELINE:
-- Keep all questions ACCESSIBLE, REAL-WORLD, PRACTICAL, and FRIENDLY.
-- Avoid tricky obscure academic trivia, compiler/runtime internals, or bizarre theoretical edge cases.
-- Questions should test real day-to-day developer knowledge that a competent junior-to-mid developer can confidently answer.
+STRICT DIFFICULTY & QUALITY RULES:
+- Generate EASY to MEDIUM level questions ONLY. Do NOT generate hard/expert/obscure questions.
+- Every question MUST be directly aligned to the TARGET JOB DESCRIPTION skills and responsibilities AND connect to the candidate's real projects/skills where possible.
+- Keep questions practical, realistic, and day-to-day developer friendly (what you would genuinely ask a junior/mid-level hire for "${jobSummary.title}").
+- Do NOT reuse textbook cliché questions like "What is REST API?" or "What HTTP code is 200?" or "What is Primary Key?". Ask fresh, concrete, scenario-based short-answer questions instead.
+- Each canonicalAnswer MUST be a crisp, unambiguous 1-3 word term/phrase so automated short-answer grading works reliably.
+- Provide 4-6 realistic acceptedSynonyms for every question.
+- Ensure all 3 ladders cover DISTINCT topics/skills from the JD and candidate projects.
 
 REQUIRED JSON FORMAT (Must match exact keys):
 {
   "projectLadders": [
     {
-      "topic": "Name of Candidate Project or Matched Tech Stack (e.g. '${projectTitles[0] || 'E-Commerce Platform'}')",
+      "topic": "Specific JD skill or Candidate Project (e.g. '${projectTitles[0] || coreTopics[0] || jobSummary.title}')",
       "level1": {
-        "statement": "Direct, practical question about the foundational concept, library, or architecture used in this project",
+        "difficulty": "EASY",
+        "statement": "Clear, easy, JD-relevant foundational question tied to this topic/project",
         "canonicalAnswer": "Short 1-3 word answer",
         "acceptedSynonyms": ["synonym1", "synonym2", "synonym3", "synonym4"]
       },
       "level2": {
-        "statement": "Practical application question about data flow, API handling, or state management in this project",
+        "difficulty": "MEDIUM",
+        "statement": "Practical scenario-based question applying this topic in real project work for ${jobSummary.title}",
         "canonicalAnswer": "Short 1-3 word answer",
         "acceptedSynonyms": ["synonym1", "synonym2", "synonym3", "synonym4"]
       },
       "level3": {
-        "statement": "Practical question about caching, optimization, indexing, or deployment practice in this project",
+        "difficulty": "MEDIUM",
+        "statement": "Accessible medium-level best-practice question (debugging, optimization, reliability, or security) for ${jobSummary.title}",
         "canonicalAnswer": "Short 1-3 word answer",
         "acceptedSynonyms": ["synonym1", "synonym2", "synonym3", "synonym4"]
       }
     },
     {
-      "topic": "Name of Candidate Project or Second Matched Stack (e.g. '${projectTitles[1] || 'REST API Backend'}')",
-      "level1": { "statement": "...", "canonicalAnswer": "...", "acceptedSynonyms": ["..."] },
-      "level2": { "statement": "...", "canonicalAnswer": "...", "acceptedSynonyms": ["..."] },
-      "level3": { "statement": "...", "canonicalAnswer": "...", "acceptedSynonyms": ["..."] }
+      "topic": "Second distinct JD skill or Candidate Project (e.g. '${projectTitles[1] || coreTopics[1] || 'Backend & APIs'}')",
+      "level1": { "difficulty": "EASY", "statement": "...", "canonicalAnswer": "...", "acceptedSynonyms": ["..."] },
+      "level2": { "difficulty": "MEDIUM", "statement": "...", "canonicalAnswer": "...", "acceptedSynonyms": ["..."] },
+      "level3": { "difficulty": "MEDIUM", "statement": "...", "canonicalAnswer": "...", "acceptedSynonyms": ["..."] }
     },
     {
-      "topic": "Name of Third Stack (e.g. '${projectTitles[2] || 'Database & Systems'}')",
-      "level1": { "statement": "...", "canonicalAnswer": "...", "acceptedSynonyms": ["..."] },
-      "level2": { "statement": "...", "canonicalAnswer": "...", "acceptedSynonyms": ["..."] },
-      "level3": { "statement": "...", "canonicalAnswer": "...", "acceptedSynonyms": ["..."] }
+      "topic": "Third distinct JD skill or Candidate Project (e.g. '${projectTitles[2] || coreTopics[2] || 'Database & Workflow'}')",
+      "level1": { "difficulty": "EASY", "statement": "...", "canonicalAnswer": "...", "acceptedSynonyms": ["..."] },
+      "level2": { "difficulty": "MEDIUM", "statement": "...", "canonicalAnswer": "...", "acceptedSynonyms": ["..."] },
+      "level3": { "difficulty": "MEDIUM", "statement": "...", "canonicalAnswer": "...", "acceptedSynonyms": ["..."] }
     }
   ],
   "coreCsQuestions": [
     {
-      "statement": "Practical question about Core CS / Web development fundamentals relevant to candidate skills",
+      "difficulty": "EASY",
+      "statement": "Fresh, practical easy question aligned to ${jobSummary.title} fundamentals",
       "canonicalAnswer": "Short answer (1-3 words)",
-      "acceptedSynonyms": ["synonym1", "synonym2", "synonym3"]
+      "acceptedSynonyms": ["synonym1", "synonym2", "synonym3", "synonym4"]
     },
     {
-      "statement": "Practical question about API status codes, data types, or database keys",
+      "difficulty": "MEDIUM",
+      "statement": "Fresh, practical medium question aligned to ${jobSummary.title} workflows",
       "canonicalAnswer": "Short answer (1-3 words)",
-      "acceptedSynonyms": ["synonym1", "synonym2", "synonym3"]
+      "acceptedSynonyms": ["synonym1", "synonym2", "synonym3", "synonym4"]
     }
   ]
 }`;
 
   try {
-    const rawResult = await callLlm(prompt, 0.4);
+    const rawResult = await callLlm(prompt, 0.75);
     if (rawResult && Array.isArray(rawResult.projectLadders) && rawResult.projectLadders.length >= 2) {
-      // Assemble structured ladder questions partitioned by difficulty
+      // Assemble structured ladder questions partitioned strictly as EASY -> MEDIUM
       const l1 = [];
       const l2 = [];
       const l3 = [];
@@ -255,7 +325,7 @@ REQUIRED JSON FORMAT (Must match exact keys):
         [
           { item: ladder.level1, level: 1, difficulty: 'EASY', marks: 1.0, list: l1 },
           { item: ladder.level2, level: 2, difficulty: 'MEDIUM', marks: 1.5, list: l2 },
-          { item: ladder.level3, level: 3, difficulty: 'HARD', marks: 2.0, list: l3 }
+          { item: ladder.level3, level: 3, difficulty: 'MEDIUM', marks: 2.0, list: l3 }
         ].forEach(({ item, level, difficulty, marks, list }) => {
           if (item && item.statement && item.canonicalAnswer) {
             list.push({
@@ -274,20 +344,27 @@ REQUIRED JSON FORMAT (Must match exact keys):
         });
       });
 
-      // Exactly 4 Simple (Level 1), 2 Medium (Level 2), 2 Hard (Level 3) = 8 questions
-      const formattedLadderQuestions = [
-        ...l1.slice(0, 4),
-        ...l2.slice(0, 2),
+      // 3 Level 1 (EASY) + 3 Level 2 (MEDIUM) + 2 Level 3 (MEDIUM) = 8 questions (strictly EASY/MEDIUM)
+      const selected = [
+        ...l1.slice(0, 3),
+        ...l2.slice(0, 3),
         ...l3.slice(0, 2)
       ];
+      // Backfill if any tier had fewer items
+      if (selected.length < 8) {
+        const usedIds = new Set(selected.map(q => q.id));
+        const extras = [...l1, ...l2, ...l3].filter(q => !usedIds.has(q.id));
+        selected.push(...extras.slice(0, 8 - selected.length));
+      }
+      const formattedLadderQuestions = selected;
 
-      // Format core CS questions
+      // Format core CS questions (1 EASY + 1 MEDIUM)
       const formattedCoreCs = (rawResult.coreCsQuestions || []).slice(0, 2).map((q, idx) => ({
         id: `dyn-corecs-${idx + 1}-${crypto.randomBytes(2).toString('hex')}`,
         category: 'CORE_CS',
-        topic: 'Engineering Fundamentals',
-        level: 1,
-        difficulty: 'EASY',
+        topic: jobSummary.title || 'Engineering Fundamentals',
+        level: idx === 0 ? 1 : 2,
+        difficulty: idx === 0 ? 'EASY' : 'MEDIUM',
         statement: q.statement,
         canonicalAnswer: q.canonicalAnswer,
         acceptedSynonyms: Array.isArray(q.acceptedSynonyms) ? q.acceptedSynonyms : [q.canonicalAnswer],
@@ -295,7 +372,7 @@ REQUIRED JSON FORMAT (Must match exact keys):
         status: 'UNLOCKED'
       }));
 
-      if (formattedLadderQuestions.length >= 8) {
+      if (formattedLadderQuestions.length >= 6) {
         return {
           ladderQuestions: formattedLadderQuestions.slice(0, 8),
           coreCsQuestions: formattedCoreCs
@@ -404,14 +481,14 @@ function buildTailoredProjectLadderFallback(candidate, job) {
     }
   ];
 
-  // 2 Hard (Level 3)
+  // 2 Medium (Level 3 - strictly Easy-to-Medium only)
   const l3Questions = [
     {
       id: `ladder-dyn-${p1.title.toLowerCase().replace(/[^a-z0-9]/g, '-').slice(0, 15)}-3-${crypto.randomBytes(2).toString('hex')}`,
       category: 'PROJECT_LADDER',
       topic: p1.title.toUpperCase(),
       level: 3,
-      difficulty: 'HARD',
+      difficulty: 'MEDIUM',
       statement: `To scale "${p1.title}" under high traffic, what in-memory data store is commonly placed before the primary database for fast caching?`,
       canonicalAnswer: 'Redis',
       acceptedSynonyms: ['Memcached', 'In-memory Cache', 'Cache', 'Redis Cache'],
@@ -423,7 +500,7 @@ function buildTailoredProjectLadderFallback(candidate, job) {
       category: 'PROJECT_LADDER',
       topic: p2.title.toUpperCase(),
       level: 3,
-      difficulty: 'HARD',
+      difficulty: 'MEDIUM',
       statement: `To prevent API abuse and server overload in "${p2.title}", what middleware strategy limits the maximum number of requests allowed per client window?`,
       canonicalAnswer: 'Rate Limiting',
       acceptedSynonyms: ['Rate Limiter', 'Throttling', 'Rate Limit', 'Throttle'],
